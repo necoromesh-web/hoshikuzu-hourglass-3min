@@ -1,0 +1,469 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no">
+<meta name="color-scheme" content="dark only">
+<!-- Safety closure: this file may run only its own inline script/style.
+     No network connections, no external resources, no form submission. -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; connect-src 'none'; base-uri 'none'; form-action 'none'">
+<link rel="icon" href="data:,">
+<title>星屑の砂時計 3分 Charm版</title>
+<style>
+  :root { color-scheme: dark only; }
+  html, body {
+    margin: 0; padding: 0; height: 100%;
+    background: #000;
+    overflow: hidden;
+    font-family: "Hiragino Maru Gothic ProN", "Hiragino Sans", sans-serif;
+    touch-action: manipulation;
+    user-select: none; -webkit-user-select: none;
+  }
+  /* Charm logical viewport: 480x480 CSS px.
+     Safe box is inset 48px; keep clear of the camera zone
+     (x 176-304, y 0-64), so content starts at y=72. */
+  #stage {
+    position: fixed; left: 50%; top: 50%;
+    width: 480px; height: 480px; overflow: hidden;
+    background: radial-gradient(ellipse at 50% 30%, #101a3a 0%, #060a1e 55%, #02030a 100%);
+    clip-path: inset(0 round 144px);
+  }
+  #wrap {
+    position: absolute; left: 48px; top: 72px;
+    width: 384px; height: 360px;
+    display: flex; flex-direction: column;
+    align-items: center; justify-content: flex-start;
+  }
+  canvas { display: block; }
+  #title {
+    color: #cfd9ff; letter-spacing: .35em; font-size: 15px;
+    line-height: 20px; margin-top: 2px;
+    text-shadow: 0 0 12px rgba(150,180,255,.8);
+  }
+  #hint {
+    color: rgba(180,195,240,.65); font-size: 13px; line-height: 18px;
+    margin-top: 2px; letter-spacing: .12em;
+  }
+</style>
+</head>
+<body>
+<div id="stage">
+  <div id="wrap">
+    <canvas id="cv"></canvas>
+    <div id="title">星 屑 の 砂 時 計</div>
+    <div id="hint">タップすると ひっくり返ります</div>
+  </div>
+</div>
+
+<script>
+"use strict";
+/* ============================================================
+   星屑の砂時計 v2
+   直したところ：
+   ・砂の描画はガラスの輪郭で「クリップ」する
+     → 砂がガラスの外へはみ出さない
+   ・上の砂は「残量」で管理し、表面は真ん中が少し窪んだ
+     すり鉢型にして、全体が均一に下がっていく
+   ・下の砂は高さマップ＋強めの「ならし」で自然な山にする
+   ・落ちる星屑は首の中心から細く落とす
+   ============================================================ */
+
+const cv = document.getElementById("cv");
+const ctx = cv.getContext("2d");
+
+// ---------- 寸法 ----------
+let W = 0, H = 0, CX = 0;
+let topY = 0, neckY = 0, botY = 0;
+let maxHalf = 0;
+const NECK_HALF = 7;
+let glassPath = null;   // ガラス内側の輪郭（クリップ用）
+
+function halfWidthAt(y) {
+  if (y < topY || y > botY) return 0;
+  const half = (botY - topY) / 2;
+  const t = Math.abs(y - neckY) / half;              // 首で0、端で1
+  const curve = Math.pow(Math.sin(Math.min(t, 1) * Math.PI / 2), 0.65);
+  return NECK_HALF + (maxHalf - NECK_HALF) * curve;
+}
+
+function buildGlassPath() {
+  glassPath = new Path2D();
+  for (let y = topY; y <= botY; y += 3) {
+    const x = CX - halfWidthAt(y) + 2;
+    if (y === topY) glassPath.moveTo(x, y); else glassPath.lineTo(x, y);
+  }
+  for (let y = botY; y >= topY; y -= 3) {
+    glassPath.lineTo(CX + halfWidthAt(y) - 2, y);
+  }
+  glassPath.closePath();
+}
+
+const stage = document.getElementById("stage");
+function fitStage() {
+  // On Charm this is 480/480 = 1. On a phone it previews the
+  // same 480x480 layout, scaled to fit the smaller screen side.
+  const s = Math.min(window.innerWidth, window.innerHeight) / 480;
+  stage.style.transform = "translate(-50%,-50%) scale(" + s + ")";
+}
+
+function resize() {
+  // Fixed logical size inside the safe box: canvas 214x318,
+  // then title + hint (42px), ending at y = 72 + 318 + 42 = 432.
+  W = 214;
+  H = 318;
+  cv.width = W; cv.height = H;
+  cv.style.width = W + "px"; cv.style.height = H + "px";
+  CX = W / 2;
+  topY = H * 0.06;
+  botY = H * 0.94;
+  neckY = (topY + botY) / 2;
+  maxHalf = W * 0.34;
+  buildGlassPath();
+  buildStars();
+  resetSand();
+}
+window.addEventListener("resize", fitStage);
+
+// ---------- 背景の星 ----------
+let bgStars = [];
+function buildStars() {
+  bgStars = [];
+  for (let i = 0; i < 110; i++) {
+    bgStars.push({
+      x: Math.random() * W, y: Math.random() * H,
+      r: Math.random() * 1.3 + 0.3,
+      p: Math.random() * Math.PI * 2,
+      sp: 0.008 + Math.random() * 0.02
+    });
+  }
+}
+
+// ---------- 砂の状態 ----------
+const COLORS = ["#ffe9a8", "#ffd166", "#a8d8ff", "#ffffff", "#e6c8ff"];
+const COLW = 3;                 // 高さマップ1列の幅
+let cols = 0;
+let pile = [];                  // 下の球：列ごとの積もり高さ
+let topLevel = 1;               // 上の球の残量 1→0
+let grains = [];                // 落ちている粒子
+let flipping = 0, flipFrom = 0;
+const DRAIN = 1 / (180 * 60);   // 1フレームで減る残量（約3分で空に）
+let pilePerGrain = 0.42;        // 粒1つ分が下に積む高さ（resetSandで体積保存になるよう計算）
+let maxPile = [];               // 列ごとの「ガラスの天井」までの高さ（これ以上は積めない）
+
+function resetSand() {
+  cols = Math.ceil(W / COLW);
+  pile = new Array(cols).fill(0);
+  topLevel = 1;
+  grains = [];
+  flipping = 0;
+  // 列ごとの天井：下の球の、その列におけるガラス上端までの高さ
+  maxPile = new Array(cols).fill(0);
+  for (let i = 0; i < cols; i++) {
+    const x = i * COLW + COLW / 2;
+    const d = Math.abs(x - CX);
+    let ceil = -1;
+    for (let y = neckY; y <= botY; y += 2) {
+      if (halfWidthAt(y) >= d) { ceil = y; break; }
+    }
+    // ガラスの外の列は天井なし＝1つも積めない（0）
+    maxPile[i] = (ceil < 0) ? 0 : Math.max(0, botY - ceil);
+  }
+  // 体積保存：上の砂の総面積V0を、ガラスの丸みも含めて格子で数える
+  let v0 = 0;
+  for (let y = topY; y <= neckY; y += 3) {
+    for (let x = CX - maxHalf; x <= CX + maxHalf; x += 3) {
+      if (Math.abs(x - CX) <= halfWidthAt(y) - 2 && y >= topSurfaceY(x, 1)) v0 += 9;
+    }
+  }
+  // 1フレームに平均0.85粒落ちて、残量はDRAINずつ減る。少し控えめに0.95倍
+  pilePerGrain = v0 * (DRAIN / (0.85 * SPAWN_RATE)) / COLW * 0.95;
+}
+
+// 天井を超えた分は捨てずに、近い列から順に空きへ寄せる。
+// 中心へ集めると頂点が尖ってしまうので、寄せる先は「近さ」優先。
+// （隣に空きが無いと捨ててしまう作りだった頃は、砂が目減りしていた）
+function clampPile() {
+  for (let i = 0; i < cols; i++) {
+    if (pile[i] > maxPile[i]) {
+      let excess = (pile[i] - maxPile[i]) * COLW;
+      pile[i] = maxPile[i];
+      for (let dist = 1; dist < cols && excess > 0; dist++) {
+        for (const j of [i - dist, i + dist]) {
+          if (j < 0 || j >= cols || excess <= 0) continue;
+          const give = Math.min((maxPile[j] - pile[j]) * COLW, excess);
+          if (give > 0) { pile[j] += give / COLW; excess -= give; }
+        }
+      }
+      // それでも余るのは球が完全に満ちた場合だけ（その分は消える）
+    }
+  }
+}
+function colOf(x) {
+  return Math.max(0, Math.min(cols - 1, Math.floor(x / COLW)));
+}
+// 上の球の表面y（列位置x）：真ん中が少し窪む すり鉢型
+function topSurfaceY(x, level) {
+  if (level === undefined) level = topLevel;
+  const bulbH = neckY - topY;
+  const base = neckY - level * bulbH * 0.94 - bulbH * 0.02;
+  const dx = Math.abs(x - CX) / maxHalf;             // 0=中心, 1=端
+  const crater = (1 - dx * dx) * bulbH * 0.10 * level;
+  return base + crater;                              // 中心ほど下（首寄り）
+}
+
+// 下の山をならす（安息角）：REPOSEより急な所を崩して緩やかな山にする。
+// 左→右と右→左を交互に掃くことで、崩れ方の偏りを消す。
+const REPOSE = 0.8;
+function relaxPile() {
+  const step = (i) => {
+    const d = pile[i] - pile[i + 1];
+    if (Math.abs(d) > REPOSE) {
+      const move = (Math.abs(d) - REPOSE) * 0.35;
+      if (d > 0) { pile[i] -= move; pile[i + 1] += move; }
+      else { pile[i] += move; pile[i + 1] -= move; }
+    }
+  };
+  for (let pass = 0; pass < 6; pass++) {
+    if (pass % 2 === 0) {
+      for (let i = 0; i < cols - 1; i++) step(i);
+    } else {
+      for (let i = cols - 2; i >= 0; i--) step(i);
+    }
+  }
+}
+
+// ---------- 更新 ----------
+const SPAWN_RATE = DRAIN / 0.00055; // 粒の密度を元の約30秒版とそろえる
+let spawnAcc = 0;
+function update(now) {
+  if (flipping > 0) return;
+
+  // 上から落とす
+  if (topLevel > 0) {
+    topLevel = Math.max(0, topLevel - DRAIN);
+    spawnAcc += SPAWN_RATE;
+    while (spawnAcc >= 1) {
+      spawnAcc -= 1;
+      if (Math.random() < 0.85) {
+        grains.push({
+          x: CX + (Math.random() * 2 - 1) * 2.5,
+          y: neckY - 4,
+          vy: 0.6 + Math.random() * 0.4,
+          r: 0.9 + Math.random() * 1.3,
+          c: COLORS[(Math.random() * COLORS.length) | 0],
+          tw: Math.random() * Math.PI * 2
+        });
+      }
+    }
+  }
+
+  // 落下と着地
+  for (let i = grains.length - 1; i >= 0; i--) {
+    const g = grains[i];
+    g.vy = Math.min(g.vy + 0.14, 5.4);
+    g.y += g.vy;
+    g.tw += 0.15;
+    const hw = halfWidthAt(g.y) - 2;
+    if (g.x < CX - hw) g.x = CX - hw;
+    if (g.x > CX + hw) g.x = CX + hw;
+    const ci = colOf(g.x);
+    const surfY = botY - pile[ci];
+    if (g.y >= surfY - 1) {
+      // 着地の体積は中心と両隣に分けて積む（尖った塔にしない）
+      pile[ci] += pilePerGrain * 0.5;
+      if (ci > 0) pile[ci - 1] += pilePerGrain * 0.25;
+      if (ci < cols - 1) pile[ci + 1] += pilePerGrain * 0.25;
+      grains.splice(i, 1);
+    }
+  }
+  relaxPile();
+  clampPile();
+
+  if (topLevel <= 0 && grains.length === 0 && flipping === 0) {
+    flipping = 0.0001;
+    flipFrom = now;
+  }
+}
+
+// ---------- 描画 ----------
+function drawStar(x, y, r, c, tw) {
+  ctx.save();
+  ctx.globalAlpha = 0.65 + 0.35 * Math.sin(tw);
+  ctx.fillStyle = c;
+  ctx.shadowColor = c;
+  ctx.shadowBlur = 6;
+  ctx.beginPath();
+  ctx.arc(x, y, r, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.restore();
+}
+
+function sandGradient(y0, y1) {
+  const grad = ctx.createLinearGradient(0, y0, 0, y1);
+  grad.addColorStop(0, "rgba(255,228,155,0.96)");
+  grad.addColorStop(0.55, "rgba(240,200,190,0.94)");
+  grad.addColorStop(1, "rgba(168,148,235,0.95)");
+  return grad;
+}
+
+// 上の砂（ガラスでクリップ）
+function drawTopSand() {
+  if (topLevel <= 0) return;
+  ctx.save();
+  ctx.clip(glassPath);
+  ctx.beginPath();
+  const step = 6;
+  for (let x = CX - maxHalf; x <= CX + maxHalf; x += step) {
+    const y = topSurfaceY(x);
+    if (x === CX - maxHalf) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+  }
+  ctx.lineTo(CX + maxHalf, neckY + 4);
+  ctx.lineTo(CX - maxHalf, neckY + 4);
+  ctx.closePath();
+  ctx.fillStyle = sandGradient(topY, neckY);
+  ctx.fill();
+  ctx.restore();
+  // 表面のキラキラ
+  for (let k = 0; k < 7; k++) {
+    const x = CX + (Math.random() * 2 - 1) * maxHalf * 0.85;
+    if (Math.abs(x - CX) < halfWidthAt(topSurfaceY(x)) - 4) {
+      drawStar(x, topSurfaceY(x) - 1, 1.1,
+        COLORS[(Math.random() * COLORS.length) | 0], Math.random() * 6);
+    }
+  }
+}
+
+// 下の砂（ガラスでクリップ）
+function drawBottomSand() {
+  ctx.save();
+  ctx.clip(glassPath);
+  ctx.beginPath();
+  ctx.moveTo(0, botY + 2);
+  for (let i = 0; i < cols; i++) {
+    ctx.lineTo(i * COLW, botY - pile[i]);
+  }
+  ctx.lineTo(W, botY + 2);
+  ctx.closePath();
+  ctx.fillStyle = sandGradient(neckY, botY);
+  ctx.fill();
+  ctx.restore();
+  // 山の表面のキラキラ
+  for (let k = 0; k < 9; k++) {
+    const i = (Math.random() * cols) | 0;
+    if (pile[i] > 2) {
+      drawStar(i * COLW + COLW / 2, botY - pile[i] - 1, 1.1,
+        COLORS[(Math.random() * COLORS.length) | 0], Math.random() * 6);
+    }
+  }
+}
+
+function drawGlass() {
+  ctx.save();
+  ctx.strokeStyle = "rgba(190,215,255,0.85)";
+  ctx.lineWidth = 2.5;
+  ctx.shadowColor = "rgba(140,180,255,0.7)";
+  ctx.shadowBlur = 8;
+  ctx.beginPath();
+  for (let y = topY; y <= botY; y += 3) {
+    const x = CX - halfWidthAt(y);
+    if (y === topY) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+  }
+  for (let y = botY; y >= topY; y -= 3) {
+    ctx.lineTo(CX + halfWidthAt(y), y);
+  }
+  ctx.closePath();
+  ctx.stroke();
+  // ハイライト
+  ctx.shadowBlur = 0;
+  ctx.strokeStyle = "rgba(255,255,255,0.25)";
+  ctx.lineWidth = 5;
+  ctx.beginPath();
+  for (let y = topY + H * 0.05; y <= neckY - H * 0.06; y += 4) {
+    const x = CX - halfWidthAt(y) + 12;
+    if (y === topY + H * 0.05) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+  }
+  ctx.stroke();
+  ctx.restore();
+
+  // 台座と支柱
+  ctx.fillStyle = "#2a3560";
+  ctx.strokeStyle = "rgba(200,220,255,0.9)";
+  ctx.lineWidth = 2;
+  const capW = maxHalf * 1.35, capH = 12;
+  roundRect(CX - capW, topY - capH - 4, capW * 2, capH, 5);
+  roundRect(CX - capW, botY + 4, capW * 2, capH, 5);
+  ctx.fillRect(CX - capW + 3, topY - 2, 6, botY - topY + 4);
+  ctx.fillRect(CX + capW - 9, topY - 2, 6, botY - topY + 4);
+}
+function roundRect(x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.arcTo(x + w, y, x + w, y + h, r);
+  ctx.arcTo(x + w, y + h, x, y + h, r);
+  ctx.arcTo(x, y + h, x, y, r);
+  ctx.arcTo(x, y, x + w, y, r);
+  ctx.closePath();
+  ctx.fill(); ctx.stroke();
+}
+
+function drawScene() {
+  // 砂まわりは全部まとめてガラスでクリップする
+  // （山の表面のキラキラや落ちる粒も、外へ出さない）
+  ctx.save();
+  ctx.clip(glassPath);
+  drawTopSand();
+  drawBottomSand();
+  for (const g of grains) drawStar(g.x, g.y, g.r, g.c, g.tw);
+  ctx.restore();
+  drawGlass();
+}
+
+// ---------- メインループ ----------
+function frame(now) {
+  ctx.clearRect(0, 0, W, H);
+
+  for (const s of bgStars) {
+    s.p += s.sp;
+    ctx.save();
+    ctx.globalAlpha = 0.35 + 0.4 * Math.abs(Math.sin(s.p));
+    ctx.fillStyle = "#dfe8ff";
+    ctx.beginPath();
+    ctx.arc(s.x, s.y, s.r, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  update(now);
+
+  ctx.save();
+  if (flipping > 0) {
+    const t = Math.min(1, (now - flipFrom) / 1100);
+    const e = t < 0.5 ? 2 * t * t : 1 - Math.pow(-2 * t + 2, 2) / 2;
+    ctx.translate(CX, neckY);
+    ctx.rotate(Math.PI * e);
+    ctx.translate(-CX, -neckY);
+    if (t >= 1) {
+      ctx.restore();
+      resetSand();
+      drawScene();
+      requestAnimationFrame(frame);
+      return;
+    }
+  }
+  drawScene();
+  ctx.restore();
+
+  requestAnimationFrame(frame);
+}
+
+// タップで手動フリップ（画面のどこでも。タップ領域は安全領域より広い）
+stage.addEventListener("pointerdown", () => {
+  if (flipping === 0) { flipping = 0.0001; flipFrom = performance.now(); }
+});
+
+fitStage();
+resize();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
